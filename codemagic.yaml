@@ -1,14 +1,14 @@
 workflows:
-  nxnative-pokeviolet-ipa:
-    name: NxNative - Pokemon Violet IPA Builder
+  nxnative-FF Resonant-ipa:
+    name: NxNative - FFResonant IPA Builder
     max_build_duration: 120
     instance_type: mac_mini_m2
     environment:
       vars:
         DEVICE_PRESET: "A16 / M2 or older (BC fallback - nxnative-nobc)"
-        GAME_NAME: "Pokemon Violet ByGD"
+        GAME_NAME: "FF Resonant ByGD"
         PROFILE_ID: "auto"
-        MOD_TITLE_ID: "01008F6008C5E000"
+        MOD_TITLE_ID: "0100606026F12000"
         PERF_PRESET: "Balanced (Handheld 0.85x - Recommended for 6GB-8GB RAM)"
         ALLOW_OTHER_METAL: "1"
         BADGE_MAX_WIDTH: "600"
