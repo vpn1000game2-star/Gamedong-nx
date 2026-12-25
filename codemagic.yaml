@@ -1,1 +1,810 @@
+workflows:
+  nxnative-pokeviolet-ipa:
+    name: NxNative - SOSFOMT IPA Builder
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      vars:
+        DEVICE_PRESET: "A16 / M2 or older (BC fallback - nxnative-nobc)"
+        GAME_NAME: "Vanguard DD2 ByGD"
+        PROFILE_ID: "auto"
+        MOD_TITLE_ID: "0100B6F01DAF6000"
+        PERF_PRESET: "Balanced (Handheld 0.85x - Recommended for 6GB-8GB RAM)"
+        ALLOW_OTHER_METAL: "1"
+        BADGE_MAX_WIDTH: "600"
+        BADGE_MAX_HEIGHT: "220"
+      groups:
+        - nxnative_secrets
+    scripts:
+      - name: Free up disk space & check tools
+        script: |
+          set -euo pipefail
+          sudo rm -rf /Applications/Xcode_15*.app /Applications/Xcode_14*.app || true
+          sudo rm -rf /Users/runner/Library/Developer/CoreSimulator/Volumes/* || true
+          df -h
+          sw_vers
+          xcodebuild -version || true
+          python3 --version || brew install python@3.13
+          which dotnet || brew install --cask dotnet-sdk
 
+      - name: Checkout nxnative source & sync profiles
+        script: |
+          set -euo pipefail
+          RUNNER_TEMP="${TMPDIR:-/tmp}/cm_runner"
+          mkdir -p "$RUNNER_TEMP"
+          echo "RUNNER_TEMP=$RUNNER_TEMP" >> "$CM_ENV"
+
+          if [[ "$DEVICE_PRESET" == *"nxnative-nobc"* ]]; then
+            git clone --depth 1 --branch no-bc https://github.com/mianmuhammadse/nxnative-nobc.git src_repo
+            cp -rf src_repo/. .
+            git clone --depth 1 --branch main https://github.com/seedds/nxnative.git "$RUNNER_TEMP/upstream_nx"
+            if [[ -d "$RUNNER_TEMP/upstream_nx/profiles" ]]; then
+              mkdir -p profiles
+              cp -rf "$RUNNER_TEMP/upstream_nx/profiles/"* profiles/ || true
+            fi
+            if [[ -f "$RUNNER_TEMP/upstream_nx/scripts/shader_split.py" ]]; then
+              cp -f "$RUNNER_TEMP/upstream_nx/scripts/shader_split.py" scripts/shader_split.py
+            fi
+            rm -rf "$RUNNER_TEMP/upstream_nx"
+          else
+            git clone --depth 1 --branch main https://github.com/seedds/nxnative.git src_repo
+            cp -rf src_repo/. .
+          fi
+
+      - name: Install dependencies & MetalToolchain
+        script: |
+          set -euo pipefail
+          xcodebuild -downloadComponent MetalToolchain || echo "Warning: MetalToolchain download skipped"
+          brew install xcodegen zstd spirv-cross unar glslang
+          python3 -m pip install --upgrade pip
+          python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd gdown pillow
+
+      - name: Download game files, mod, icon, frames, badge, and keys
+        script: |
+          set -euo pipefail
+          RUNNER_TEMP="${TMPDIR:-/tmp}/cm_runner"
+          WORK="$RUNNER_TEMP/nxnative"
+          mkdir -p "$WORK"
+          GAME_URL="${GAME_URL:-${Game_URL:-}}"
+
+          cat << 'EOF' > "$WORK/dl.py"
+          import re, sys, subprocess
+          from pathlib import Path
+          from urllib.parse import urlparse, parse_qs
+
+          raw_urls = sys.argv[1].strip()
+          out_prefix = sys.argv[2]
+          urls = [u.strip() for u in re.split(r"[\s,]+", raw_urls) if u.strip()]
+          if not urls:
+              sys.exit("No valid URLs provided.")
+
+          for idx, url in enumerate(urls, start=1):
+              parsed = urlparse(url)
+              query = parse_qs(parsed.query)
+              fid = None
+              if parsed.netloc.lower() in ("drive.google.com", "www.drive.google.com"):
+                  m = re.search(r"/file/d/([^/]+)", parsed.path)
+                  if m:
+                      fid = m.group(1)
+                  elif query.get("id"):
+                      fid = query["id"][0]
+              if not fid and re.fullmatch(r"[-A-Za-z0-9_]{20,}", url):
+                  fid = url
+
+              part_dir = Path(f"{out_prefix}_parts")
+              part_dir.mkdir(parents=True, exist_ok=True)
+              if fid:
+                  subprocess.run(["gdown", fid, "--fuzzy", "-O", str(part_dir) + "/"], check=True)
+              else:
+                  fname = Path(parsed.path).name or f"part_{idx:03d}.bin"
+                  subprocess.run(["curl", "-fL", "--retry", "3", "--retry-delay", "2", "-A", "Mozilla/5.0", url, "-o", str(part_dir / fname)], check=True)
+          EOF
+
+          download_parts() {
+            local urls="$1" label="$2"
+            [[ -z "${urls:-}" ]] && { echo "Missing $label URL"; exit 1; }
+            python3 "$WORK/dl.py" "$urls" "$WORK/$label"
+            ls -lh "$WORK/${label}_parts"
+          }
+
+          download_parts "$GAME_URL" "game"
+          if [[ -n "${KEYS_URL:-}" ]]; then
+            python3 "$WORK/dl.py" "$KEYS_URL" "$WORK/keys"
+            cp -f "$(find "$WORK/keys_parts" -type f | head -n 1)" "$WORK/prod.keys"
+            chmod 600 "$WORK/prod.keys"
+          fi
+          [[ -n "${UPDATE_URL:-}" ]] && download_parts "$UPDATE_URL" "update"
+          [[ -n "${DLC_URL:-}" ]] && download_parts "$DLC_URL" "dlc"
+
+          if [[ -n "${MOD_URL:-}" ]]; then
+            python3 "$WORK/dl.py" "$MOD_URL" "$WORK/mod"
+            MOD_FILE="$(find "$WORK/mod_parts" -type f | head -n 1)"
+            mkdir -p "$WORK/mod_extracted"
+            unar -o "$WORK/mod_extracted" "$MOD_FILE"
+            rm -rf "$WORK/mod_parts"
+          fi
+
+          if [[ -n "${ICON_URL:-}" ]]; then
+            set +e
+            python3 "$WORK/dl.py" "$ICON_URL" "$WORK/custom_icon"
+            ICON_RC=$?
+            set -e
+            if [[ $ICON_RC -eq 0 ]]; then
+              ICON_FILE="$(find "$WORK/custom_icon_parts" -type f | head -n 1 || true)"
+              if [[ -n "${ICON_FILE:-}" ]]; then
+                mkdir -p "$WORK/icon_out"
+                cp -f "$ICON_FILE" "$WORK/icon_out/custom_icon.png"
+              fi
+            fi
+            rm -rf "$WORK/custom_icon_parts"
+          fi
+
+          if [[ -n "${CREDIT_BADGE_URL:-}" ]]; then
+            set +e
+            python3 "$WORK/dl.py" "$CREDIT_BADGE_URL" "$WORK/badge_dl"
+            BADGE_RC=$?
+            set -e
+            if [[ $BADGE_RC -eq 0 ]]; then
+              BADGE_FILE="$(find "$WORK/badge_dl_parts" -type f | head -n 1 || true)"
+              if [[ -n "${BADGE_FILE:-}" ]]; then
+                mkdir -p "$WORK/badge_out"
+                cp -f "$BADGE_FILE" "$WORK/badge_out/raw_badge"
+              fi
+            fi
+            rm -rf "$WORK/badge_dl_parts"
+          fi
+
+          if [[ -n "${FRAMES_URL:-}" ]]; then
+            set +e
+            python3 "$WORK/dl.py" "$FRAMES_URL" "$WORK/frames"
+            DL_RC=$?
+            set -e
+            if [[ $DL_RC -eq 0 ]]; then
+              FRAME_ARCHIVE="$(find "$WORK/frames_parts" -type f | head -n 1 || true)"
+              if [[ -n "${FRAME_ARCHIVE:-}" ]]; then
+                mkdir -p "$WORK/frames_extracted"
+                if [[ "$FRAME_ARCHIVE" =~ \.(png|webp|PNG|WEBP)$ ]]; then
+                  cp -f "$FRAME_ARCHIVE" "$WORK/frames_extracted/frame_001.${FRAME_ARCHIVE##*.}"
+                else
+                  unar -o "$WORK/frames_extracted" "$FRAME_ARCHIVE" || true
+                fi
+                find "$WORK/frames_extracted" -name "._*" -o -path "*/__MACOSX/*" -delete 2>/dev/null || true
+              fi
+            fi
+            rm -rf "$WORK/frames_parts"
+          fi
+      - name: Prepare & resize credit_badge.png + patch Launcher.swift & build scripts
+        script: |
+          set -euo pipefail
+          RUNNER_TEMP="${TMPDIR:-/tmp}/cm_runner"
+          WORK="$RUNNER_TEMP/nxnative"
+          MAX_W="${BADGE_MAX_WIDTH:-480}"
+          MAX_H="${BADGE_MAX_HEIGHT:-84}"
+
+          python3 - "$WORK" "$MAX_W" "$MAX_H" << 'PY'
+          import sys
+          from pathlib import Path
+          from PIL import Image, ImageOps
+
+          work = Path(sys.argv[1])
+          max_w = max(120, int(sys.argv[2]))
+          max_h = max(24, int(sys.argv[3]))
+
+          candidates = [
+              work / "badge_out/raw_badge",
+              Path("assets/credit_badge.png"),
+              Path("dm/ios/Sources/credit_badge.png"),
+          ]
+          src = next((p for p in candidates if p.exists() and p.stat().st_size > 0), None)
+          if not src:
+              print("WARN: No credit_badge source found; skipping badge prep.")
+              sys.exit(0)
+
+          try:
+              with Image.open(src) as chk:
+                  chk.verify()
+              with Image.open(src) as im:
+                  im.load()
+                  img = ImageOps.exif_transpose(im).convert("RGBA")
+          except Exception as e:
+              print(f"WARN: Invalid badge image ({src}): {e}")
+              sys.exit(0)
+
+          scale = min(max_w / max(1, img.width), max_h / max(1, img.height))
+          new_w = max(1, int(round(img.width * scale)))
+          new_h = max(1, int(round(img.height * scale)))
+          if (new_w, new_h) != img.size:
+              img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+          out_paths = [
+              work / "badge_out/credit_badge.png",
+              Path("dm/ios/Sources/credit_badge.png"),
+          ]
+          for out in out_paths:
+              out.parent.mkdir(parents=True, exist_ok=True)
+              img.save(out, format="PNG", optimize=True, compress_level=8)
+              print(f"Prepared badge: {out} ({img.size[0]}x{img.size[1]}, {out.stat().st_size} bytes)")
+          PY
+
+          BADGE_READY="$WORK/badge_out/credit_badge.png"
+          if [[ -f "$BADGE_READY" ]]; then
+            echo "BADGE_READY=$BADGE_READY" >> "$CM_ENV"
+          fi
+
+          LAUNCHER="dm/ios/Sources/Launcher.swift"
+          if [[ -f "$LAUNCHER" ]]; then
+            python3 - "$LAUNCHER" << 'PY'
+          import re, sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          text = p.read_text(encoding="utf-8", errors="replace")
+
+          if "creditBadgeImage()" not in text:
+              helper = '''    private func creditBadgeImage() -> UIImage? {
+                  if let url = Bundle.main.url(forResource: "credit_badge", withExtension: "png"),
+                     let data = try? Data(contentsOf: url),
+                     let img = UIImage(data: data) {
+                      return img
+                  }
+                  let direct = Bundle.main.bundleURL.appendingPathComponent("credit_badge.png")
+                  if let data = try? Data(contentsOf: direct),
+                     let img = UIImage(data: data) {
+                      return img
+                  }
+                  return UIImage(named: "credit_badge")
+              }
+
+          '''
+              anchor = "    private func header(icon size: CGFloat) -> some View {"
+              if anchor in text:
+                  text = text.replace(anchor, helper + anchor, 1)
+              else:
+                  print("WARN: header anchor not found in Launcher.swift")
+
+          badge_view = '''                if let badge = creditBadgeImage() {
+                              Image(uiImage: badge)
+                                  .resizable()
+                                  .scaledToFit()
+                                  .frame(maxWidth: size > 72 ? 260 : 230, maxHeight: size > 72 ? 110 : 85)
+                                  .accessibilityLabel("Port By GAMEDONG")
+                          }
+          '''
+          if "creditBadgeImage()" in text and "Image(uiImage: badge)" not in text:
+              pat = re.compile(
+                  r'(Text\(\(\[Self\.publisher\].*?\.lineLimit\(1\))(\s*playButton)',
+                  re.DOTALL,
+              )
+              new_text, count = pat.subn(r'\1\n' + badge_view + r'\2', text, count=1)
+              if count > 0:
+                  text = new_text
+                  print("Patched Launcher.swift (badge inserted)")
+              else:
+                  print("WARN: Could not match publisher+playButton block in Launcher.swift")
+
+          p.write_text(text, encoding="utf-8")
+          PY
+          fi
+
+          BUILD_IPA="dm/ios/tools/build_ipa.sh"
+          if [[ -f "$BUILD_IPA" ]] && ! grep -q "credit_badge.png" "$BUILD_IPA"; then
+            python3 - "$BUILD_IPA" << 'PY'
+          import sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          text = p.read_text(encoding="utf-8", errors="replace")
+          target = '[ -n "$APP" ] && [ -d "$APP" ] || die "no built app"; t "app: $APP"'
+          inject = target + '''
+          BADGE_SRC="${DM_CREDIT_BADGE:-$IOS_SOURCE/Sources/credit_badge.png}"
+          if [ -f "$BADGE_SRC" ]; then
+            cp "$BADGE_SRC" "$APP/credit_badge.png" || die "copy credit_badge.png"
+          fi'''
+          if target in text:
+              p.write_text(text.replace(target, inject, 1), encoding="utf-8")
+              print("Patched build_ipa.sh")
+          PY
+          fi
+
+          STAGE_RES="dm/ios/tools/stage_resources.sh"
+          if [[ -f "$STAGE_RES" ]] && ! grep -q "credit_badge.png" "$STAGE_RES"; then
+            python3 - "$STAGE_RES" << 'PY'
+          import sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          text = p.read_text(encoding="utf-8", errors="replace")
+          snippet = '''
+          BADGE_SRC="${DM_CREDIT_BADGE:-$resource_dm/ios/Sources/credit_badge.png}"
+          [ -f "$BADGE_SRC" ] && cp "$BADGE_SRC" "$APP/credit_badge.png" || true
+          '''
+          p.write_text(text + snippet, encoding="utf-8")
+          print("Patched stage_resources.sh")
+          PY
+          fi
+
+      - name: Extract archives or prepare game packages
+        script: |
+          set -euo pipefail
+          RUNNER_TEMP="${TMPDIR:-/tmp}/cm_runner"
+          WORK="$RUNNER_TEMP/nxnative"
+          GAME_DIR="$RUNNER_TEMP/GameFiles"
+          mkdir -p "$GAME_DIR"
+
+          cat << 'EOF' > "$WORK/prep.py"
+          import re, shutil, subprocess, sys
+          from pathlib import Path
+
+          work, game_dir = Path(sys.argv[1]), Path(sys.argv[2])
+          exts = {".nsp", ".xci", ".nsz", ".xcz", ".nup"}
+          rars = (b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")
+
+          def add_pkg(src, label):
+              dst = game_dir / src.name
+              if dst.exists():
+                  raise SystemExit("Duplicate package: " + src.name)
+              shutil.copy2(src, dst)
+
+          def pick_first_archive(files):
+              for pat in (r"\.part0*1\.rar$", r"\.001$", r"\.rar$", r"\.zip$", r"\.7z$"):
+                  matches = sorted(f for f in files if re.search(pat, f.name, re.IGNORECASE))
+                  if matches:
+                      return matches[0]
+              return sorted(files)[0]
+
+          def proc(label):
+              pdir = work / f"{label}_parts"
+              if not pdir.exists():
+                  return
+              files = [f for f in pdir.iterdir() if f.is_file()]
+              if not files:
+                  return
+              first_file = pick_first_archive(files)
+              sig = first_file.open("rb").read(8)
+              is_rar = any(sig.startswith(m) for m in rars)
+              is_zip = sig.startswith(b"PK\x03\x04")
+              is_7z = sig.startswith(b"7z\xbc\xaf\x27\x1c")
+              is_split = bool(re.search(r"\.(part\d+\.rar|\d{3}|z\d{2}|r\d{2})$", first_file.name, re.IGNORECASE))
+              if is_rar or is_zip or is_7z or is_split:
+                  edir = work / f"extracted-{label}"
+                  edir.mkdir(parents=True, exist_ok=True)
+                  subprocess.run(["unar", "-o", str(edir), str(first_file)], check=True)
+                  pkgs = sorted(p for p in edir.rglob("*") if p.is_file() and p.suffix.lower() in exts)
+                  if pkgs:
+                      for p in pkgs:
+                          add_pkg(p, label)
+                  else:
+                      exefs = list(edir.rglob("exefs"))
+                      if exefs:
+                          root = exefs[0].parent
+                          for sub in ("exefs", "romfs"):
+                              if (root / sub).exists():
+                                  shutil.copytree(root / sub, game_dir / sub, dirs_exist_ok=True)
+                      else:
+                          raise SystemExit(f"No valid packages in {label}")
+              else:
+                  for f in sorted(files):
+                      if f.suffix.lower() in exts:
+                          add_pkg(f, label)
+                      else:
+                          s = f.open("rb").read(8)
+                          ext = ".xci" if s[:4] == b"HEAD" else (".nup" if s[:3] == b"NUP" else ".nsp")
+                          shutil.copy2(f, game_dir / f"{label}_{f.stem}{ext}")
+
+          for lbl in ("game", "update", "dlc"):
+              proc(lbl)
+          EOF
+
+          python3 "$WORK/prep.py" "$WORK" "$GAME_DIR"
+          rm -rf "$WORK/"*_parts "$WORK/extracted-"*
+
+      - name: Fetch ExeFS (.ips) patch
+        script: |
+          set -euo pipefail
+          RUNNER_TEMP="${TMPDIR:-/tmp}/cm_runner"
+          WORK="$RUNNER_TEMP/nxnative"
+          [[ -n "${EXEFS_URL:-}" ]] || { echo "No EXEFS_URL: building without ExeFS patch"; exit 0; }
+          grep -q DM_EXEFS_PATCHES dm/tools/patch_nso.py || { echo "This nxnative source cannot bake ExeFS patches"; exit 1; }
+          python3 "$WORK/dl.py" "$EXEFS_URL" "$WORK/exefs_dl"
+          mkdir -p "$WORK/exefs_x" "$WORK/exefs"
+          unar -o "$WORK/exefs_x" "$(find "$WORK/exefs_dl_parts" -type f | head -n 1)"
+          find "$WORK/exefs_x" -name '*.ips' ! -name '._*' -exec cp {} "$WORK/exefs/" \;
+          ls -l "$WORK/exefs"
+          [[ -n "$(ls -A "$WORK/exefs")" ]] || { echo "No .ips found"; exit 1; }
+          echo "DM_EXEFS_PATCHES=$WORK/exefs" >> "$CM_ENV"
+
+      - name: Update shader toolchain lock and header
+        script: |
+          set -euo pipefail
+          CHAIN_SCRIPT="$(find . -name dmsh_chain.py -type f -print -quit || true)"
+          if [[ -n "$CHAIN_SCRIPT" ]]; then
+            python3 "$CHAIN_SCRIPT" --update-lock 2>/dev/null || python3 "$CHAIN_SCRIPT" --help >/dev/null || true
+            python3 "$CHAIN_SCRIPT" --header 2>/dev/null || true
+          fi
+      - name: Build unsigned IPA & inject mods/env
+        script: |
+          set -euo pipefail
+          RUNNER_TEMP="${TMPDIR:-/tmp}/cm_runner"
+          WORK="$RUNNER_TEMP/nxnative"
+          GAME_DIR="$RUNNER_TEMP/GameFiles"
+          OUTPUT="$RUNNER_TEMP/NxNative.ipa"
+          mkdir -p "$WORK" "$GAME_DIR"
+
+          cat << 'EOF' > "$WORK/patch.py"
+          import re
+          from pathlib import Path
+
+          bad = (
+              "reactiveMaskTextureUsage", "reactiveTextureUsage",
+              "colorContentOffsetX", "colorContentOffsetY",
+              "depthContentOffsetX", "depthContentOffsetY",
+              "motionContentOffsetX", "motionContentOffsetY",
+              "reactiveMaskContentOffsetX", "reactiveMaskContentOffsetY",
+              "outputOffsetX", "outputOffsetY",
+              "outputResolutionMotionVectorsEnabled",
+          )
+
+          for path in Path(".").rglob("nvn_mtl.m"):
+              lines = path.read_text(errors="replace").splitlines(keepends=True)
+              changed, out = False, []
+              for line in lines:
+                  st = line.lstrip()
+                  if "else u = sc.reactiveTextureUsage;" in line:
+                      ind = line[: len(line) - len(st)]
+                      out.append(f"{ind}u = sc.reactiveTextureUsage;\n")
+                      changed = True
+                  elif any(t in line for t in bad) and not st.startswith("//"):
+                      out.append("// " + line)
+                      changed = True
+                  else:
+                      out.append(line)
+              if changed:
+                  path.write_text("".join(out))
+
+          for path in Path(".").rglob("DmGamepad.m"):
+              lines = path.read_text(errors="replace").splitlines(keepends=True)
+              changed, out = False, []
+              for line in lines:
+                  if "deviceMotionBody" in line and not line.lstrip().startswith("//"):
+                      out.append("// " + line)
+                      changed = True
+                  else:
+                      out.append(line)
+              if changed:
+                  path.write_text("".join(out))
+
+          ios_root = Path("dm/ios") if Path("dm/ios").exists() else Path(".")
+          pat = re.compile(r"^(\s*)(.+\.alpha\s*=\s*)(0\.[6-9]\d*|1\.0+)(\s*;.*)$")
+          keys = ("touch", "pad", "overlay", "btn")
+          for path in ios_root.rglob("*.m"):
+              raw = path.read_text(errors="replace")
+              if path.name == "nvn_mtl.m" or ("UIButton" not in raw and "touch" not in raw.lower()):
+                  continue
+              out, changed = [], False
+              for line in raw.splitlines(keepends=True):
+                  m = pat.match(line)
+                  if m and any(k in line.lower() for k in keys):
+                      out.append(f"{m.group(1)}{m.group(2)}0.38{m.group(4)}\n")
+                      changed = True
+                  else:
+                      out.append(line)
+              if changed:
+                  path.write_text("".join(out))
+          EOF
+
+          python3 "$WORK/patch.py"
+          CMD=(python3 scripts/build_ipa_from_nsp.py "$GAME_DIR" -o "$OUTPUT" --allow-other-metal)
+          [[ -s "$WORK/prod.keys" ]] && CMD+=(-k "$WORK/prod.keys")
+          [[ -n "${PROFILE_ID:-}" && "${PROFILE_ID}" != "auto" && "${PROFILE_ID}" != "none" ]] && CMD+=(--profile "$PROFILE_ID")
+          export DM_CREDIT_BADGE="${BADGE_READY:-$PWD/dm/ios/Sources/credit_badge.png}"
+          "${CMD[@]}" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          if [[ -n "${DM_EXEFS_PATCHES:-}" ]]; then
+            grep -rhi "patches baked in" "$RUNNER_TEMP/build.log" "$GAME_DIR" --include='*.log' || echo "WARNING: could not confirm the ExeFS patch was baked in"
+          fi
+
+          mkdir -p "$WORK/saved_covers"
+          find "$GAME_DIR" "$RUNNER_TEMP" -maxdepth 4 -type f \( -iname "*icon*.jpg" -o -iname "*icon*.jpeg" -o -iname "*icon*.png" \) -exec cp -f {} "$WORK/saved_covers/" \; 2>/dev/null || true
+          rm -rf "$GAME_DIR"
+          df -h
+          [[ -s "$OUTPUT" ]] || { echo "IPA missing"; exit 1; }
+          cat << 'EOF' > "$WORK/inject.py"
+          import plistlib, random, re, shutil, sys, tempfile, zipfile
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+          work, ipa_path = Path(sys.argv[1]), Path(sys.argv[2])
+          tid = (sys.argv[3] or "0100ED400EEC2000").strip()
+          preset = sys.argv[4]
+          custom_game_name = (sys.argv[5] if len(sys.argv) > 5 else "").strip()
+          mod_dir = work / "mod_extracted"
+          has_mod = mod_dir.exists() and any(mod_dir.rglob("*"))
+
+          existing_env = ""
+          if has_mod:
+              for cand in mod_dir.rglob("env.txt"):
+                  existing_env = cand.read_text(errors="replace").strip()
+                  break
+
+          env_lines = [
+              line.strip()
+              for line in (existing_env.splitlines() if existing_env else [])
+              if line.strip()
+              and not line.strip().startswith(("DM_MODS_DIR=", "DM_ROMFS_OVERLAY="))
+          ]
+          joined = "\n".join(env_lines)
+          if "DM_ALIAS_SIZE=" not in joined:
+              env_lines.append("DM_ALIAS_SIZE=0x200000000")
+          if "Balanced" in preset:
+              env_lines += [x for x in ("DM_OPMODE=0", "DM_RENDER_SCALE=0.85") if x.split("=")[0] not in joined]
+          elif "Low RAM Saver" in preset:
+              env_lines += [x for x in ("DM_OPMODE=0", "DM_RENDER_SCALE=0.65", "DM_FPS_TARGET=30") if x.split("=")[0] not in joined]
+          if has_mod:
+              env_lines.append("DM_ROMFS_OVERLAY=mods")
+          env_txt = "\n".join(env_lines) + "\n"
+
+          def _strip_credit(name: str) -> str:
+              cleaned = re.sub(r"\s*(PORT\s+)?BY\s+GAMEDONG\s*$", "", name.strip(), flags=re.IGNORECASE)
+              return cleaned.strip() or "NxNative"
+
+          def _load_font(px_size: int):
+              for fpath in ("/System/Library/Fonts/Supplemental/Impact.ttf", "/System/Library/Fonts/Supplemental/Arial Black.ttf", "/System/Library/Fonts/Helvetica.ttc"):
+                  if Path(fpath).exists():
+                      try:
+                          return ImageFont.truetype(fpath, size=px_size)
+                      except Exception:
+                          pass
+              return ImageFont.load_default()
+
+          def _lerp_color(c1, c2, t: float):
+              t = max(0.0, min(1.0, t))
+              return tuple(int(c1[i] + (c2[i] - c1[i]) * t) for i in range(4))
+
+          def _build_outer_gradient_frame(w: int, h: int, ring_scale: float = 0.46) -> Image.Image:
+              gw, gh = 128, 128
+              grad = Image.new("RGBA", (gw, gh), (0, 0, 0, 255))
+              px = grad.load()
+              c1, c2, c3 = (0, 229, 255), (145, 55, 255), (255, 46, 147)
+              for y in range(gh):
+                  ty = y / max(1, gh - 1)
+                  for x in range(gw):
+                      t = 0.55 * (x / max(1, gw - 1)) + 0.45 * ty
+                      a, b, k = (c1, c2, t * 2.0) if t < 0.5 else (c2, c3, (t - 0.5) * 2.0)
+                      px[x, y] = (int((a[0] + (b[0] - a[0]) * k) * 0.72), int((a[1] + (b[1] - a[1]) * k) * 0.72), int((a[2] + (b[2] - a[2]) * k) * 0.72), 235)
+              grad = grad.resize((w, h), Image.Resampling.BICUBIC)
+              mask = Image.new("L", (w, h), 255)
+              cx, cy, r = w // 2, h // 2, int(min(w, h) * ring_scale)
+              ImageDraw.Draw(mask).ellipse([cx - r, cy - r, cx + r, cy + r], fill=0)
+              grad.putalpha(mask.filter(ImageFilter.GaussianBlur(radius=max(2, int(min(w, h) * 0.015)))))
+              return grad
+
+          def _build_gd_overlay(w: int, h: int, style_idx: int) -> Image.Image:
+              cyan, pink, void_dark, white = (0, 229, 255, 255), (255, 46, 147, 255), (7, 8, 12, 235), (255, 255, 255, 255)
+              glow_layer, line_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0)), Image.new("RGBA", (w, h), (0, 0, 0, 0))
+              gdraw, ldraw = ImageDraw.Draw(glow_layer), ImageDraw.Draw(line_layer)
+              m, stroke_w = max(3, int(min(w, h) * 0.025)), max(3, int(min(w, h) * 0.022))
+              for i in range(200):
+                  t = i / 199.0
+                  col = _lerp_color((pink, cyan) if style_idx == 5 else (cyan, pink), (cyan, pink) if style_idx == 5 else (pink, cyan), t)
+                  a0, a1 = -90 + t * 360, -90 + ((i + 1.35) / 200.0) * 360
+                  box = [m, m, w - m, h - m]
+                  ldraw.arc(box, start=a0, end=a1, fill=col, width=stroke_w)
+                  gdraw.arc(box, start=a0, end=a1, fill=col, width=int(stroke_w * 2.2))
+              overlay = Image.alpha_composite(glow_layer.filter(ImageFilter.GaussianBlur(radius=max(3, int(min(w, h) * 0.025)))), line_layer)
+              draw = ImageDraw.Draw(overlay)
+              bw, bh = int(w * 0.27), int(h * 0.17)
+              bx0, by0 = int(w * 0.05), int(h * 0.05)
+              draw.rounded_rectangle([bx0, by0, bx0 + bw, by0 + bh], radius=max(8, bh // 3), fill=void_dark, outline=cyan, width=max(2, stroke_w // 2))
+              font = _load_font(max(14, int(bh * 0.62)))
+              bbox = draw.textbbox((0, 0), "GD", font=font)
+              tx, ty = bx0 + (bw - (bbox[2] - bbox[0])) / 2 - bbox[0], by0 + (bh - (bbox[3] - bbox[1])) / 2 - bbox[1]
+              draw.text((tx + 2, ty + 2), "GD", font=font, fill=pink)
+              draw.text((tx, ty), "GD", font=font, fill=white)
+              return overlay
+
+          def _list_frame_candidates(work_dir: Path):
+              found = []
+              for d in (work_dir / "frames_extracted", work_dir / "frames", Path("assets/frames")):
+                  if d.exists():
+                      found.extend(p for p in d.rglob("*") if p.is_file() and p.suffix.lower() in (".png", ".webp") and not p.name.startswith("._") and "__MACOSX" not in p.parts)
+              return sorted(set(found))
+
+          def _compose_icon_with_frame(base_rgba: Image.Image, frame_pool, rng_obj, style_idx: int, custom_icon_rgba=None) -> Image.Image:
+              w, h = base_rgba.size
+              if custom_icon_rgba is not None:
+                  return custom_icon_rgba.convert("RGBA").resize((w, h), Image.Resampling.LANCZOS)
+              base = base_rgba.convert("RGBA").resize((w, h), Image.Resampling.LANCZOS)
+              pool = list(frame_pool)
+              rng_obj.shuffle(pool)
+              composed = None
+              for cand in pool:
+                  try:
+                      with Image.open(cand) as f_im:
+                          f_im.load()
+                          composed = Image.alpha_composite(base, f_im.convert("RGBA").resize((w, h), Image.Resampling.LANCZOS))
+                          break
+                  except Exception:
+                      continue
+              if composed is None:
+                  with_grad = Image.alpha_composite(base, _build_outer_gradient_frame(w, h, ring_scale=0.46))
+                  composed = Image.alpha_composite(with_grad, _build_gd_overlay(w, h, style_idx))
+              return composed
+
+          def _save_png_clean(img: Image.Image, dst: Path) -> bool:
+              tmp = dst.with_suffix(".tmp.png")
+              img.convert("RGBA").save(tmp, format="PNG", compress_level=6)
+              if tmp.exists() and tmp.stat().st_size > 0:
+                  tmp.replace(dst)
+                  return True
+              tmp.unlink(missing_ok=True)
+              return False
+
+          def _is_nearly_black(img: Image.Image) -> bool:
+              sm = img.convert("RGB").resize((16, 16), Image.Resampling.BILINEAR)
+              bright = sum(1 for r, g, b in sm.getdata() if (r + g + b) > 45)
+              return bright < 8
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              tmp_path = Path(tmpdir)
+              with zipfile.ZipFile(ipa_path, "r") as zf:
+                  zf.extractall(tmp_path)
+              app_dirs = sorted(tmp_path.glob("Payload/*.app"))
+              if app_dirs:
+                  app_dir = app_dirs[0]
+                  (app_dir / "env.txt").write_text(env_txt, encoding="utf-8")
+
+                  badge_candidates = [work / "badge_out/credit_badge.png", Path("dm/ios/Sources/credit_badge.png")]
+                  badge_src = next((p for p in badge_candidates if p.exists() and p.stat().st_size > 0), None)
+                  if badge_src:
+                      shutil.copy2(badge_src, app_dir / "credit_badge.png")
+                      print(f"Injected badge into IPA: {app_dir / 'credit_badge.png'}")
+
+                  if has_mod:
+                      for item in mod_dir.rglob("*"):
+                          if item.is_file() and item.name != "env.txt":
+                              rel = item.relative_to(mod_dir)
+                              target = app_dir / rel if any(p.name.lower() == "mods" for p in mod_dir.iterdir()) else app_dir / "mods" / tid / rel
+                              target.parent.mkdir(parents=True, exist_ok=True)
+                              shutil.copy2(item, target)
+
+                  custom_icon_rgba = None
+                  custom_icon_src = next(
+                      (
+                          p for p in (
+                              work / "icon_out/custom_icon.png",
+                              Path("assets/custom_icon.png"),
+                          )
+                          if p.exists() and p.stat().st_size > 0
+                      ),
+                      None,
+                  )
+                  if custom_icon_src:
+                      try:
+                          with Image.open(custom_icon_src) as c_im:
+                              c_im.load()
+                              custom_icon_rgba = c_im.convert("RGBA")
+                      except Exception as e:
+                          print(f"Custom icon skip: {e}")
+
+                  plist_path = app_dir / "Info.plist"
+                  plist_data = plistlib.load(plist_path.open("rb")) if plist_path.exists() else {}
+                  original_name = (plist_data.get("CFBundleDisplayName") or plist_data.get("CFBundleName") or app_dir.stem).strip()
+                  clean_name = _strip_credit(custom_game_name or original_name)
+                  if plist_path.exists():
+                      plist_data["CFBundleDisplayName"] = clean_name
+                      plist_data["CFBundleName"] = clean_name
+
+                  rng = random.Random(f"{clean_name}_{tid}")
+                  style_idx = rng.randint(1, 6)
+                  frame_pool = _list_frame_candidates(work)
+                  icon_specs = [
+                      ("AppIcon-20@2x.png", 40), ("AppIcon-20@3x.png", 60),
+                      ("AppIcon-29@2x.png", 58), ("AppIcon-29@3x.png", 87),
+                      ("AppIcon-40@2x.png", 80), ("AppIcon-40@3x.png", 120),
+                      ("AppIcon60x60@2x.png", 120), ("AppIcon60x60@3x.png", 180),
+                      ("AppIcon76x76@2x~ipad.png", 152), ("AppIcon83.5x83.5@2x~ipad.png", 167),
+                      ("AppIcon1024.png", 1024),
+                  ]
+                  written = []
+                  composed_pool = []
+                  existing_icons = [
+                      x for x in app_dir.rglob("*.png")
+                      if ("appicon" in x.name.lower() or x.name.lower() == "icon.png")
+                      and x.name.lower() != "credit_badge.png"
+                      and not x.name.endswith(".tmp.png")
+                  ]
+                  for p in sorted(existing_icons, key=lambda x: x.stat().st_size, reverse=True):
+                      try:
+                          with Image.open(p) as im:
+                              im.load()
+                              rgba = im.convert("RGBA")
+                          composed = _compose_icon_with_frame(rgba, frame_pool, rng, style_idx, custom_icon_rgba)
+                          if _is_nearly_black(composed):
+                              continue
+                          if _save_png_clean(composed, p):
+                              written.append(p.stem)
+                              composed_pool.append((p.stat().st_size, p))
+                      except Exception:
+                          pass
+
+                  master_icon = max(composed_pool, key=lambda t: t[0])[1] if composed_pool else None
+                  if not master_icon:
+                      cover = next(
+                          (
+                              c for r in (work / "saved_covers", app_dir) if r.exists()
+                              for c in r.rglob("*icon*.*")
+                              if c.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+                              and "appicon" not in c.name.lower()
+                          ),
+                          None,
+                      )
+                      if cover:
+                          master_icon = cover
+
+                  written_set = set(written)
+                  for fname, px in icon_specs:
+                      out_icon = app_dir / fname
+                      need_fix = (not out_icon.exists()) or out_icon.stat().st_size == 0
+                      if not need_fix:
+                          try:
+                              with Image.open(out_icon) as chk:
+                                  chk.load()
+                                  need_fix = _is_nearly_black(chk)
+                          except Exception:
+                              need_fix = True
+                      if out_icon.stem in written_set and not need_fix:
+                          continue
+                      if master_icon and master_icon.exists():
+                          with Image.open(master_icon) as m_im:
+                              m_im.load()
+                              base = m_im.convert("RGBA").resize((px, px), Image.Resampling.LANCZOS)
+                          composed = _compose_icon_with_frame(base, frame_pool, rng, style_idx, custom_icon_rgba)
+                      else:
+                          base = Image.new("RGBA", (px, px), (7, 8, 12, 255))
+                          composed = _compose_icon_with_frame(base, frame_pool, rng, style_idx, custom_icon_rgba)
+                      out_icon.unlink(missing_ok=True)
+                      if _save_png_clean(composed, out_icon):
+                          written.append(out_icon.stem)
+                          written_set.add(out_icon.stem)
+
+                  assets_car = app_dir / "Assets.car"
+                  if assets_car.exists():
+                      assets_car.unlink(missing_ok=True)
+
+                  if plist_path.exists():
+                      plist_data.pop("CFBundleIconName", None)
+                      plist_data["CFBundleIcons"] = {
+                          "CFBundlePrimaryIcon": {
+                              "CFBundleIconFiles": sorted(
+                                  {n for n in written if "ipad" not in n.lower() and "1024" not in n.lower()}
+                              ) or ["AppIcon60x60@2x"]
+                          }
+                      }
+                      plistlib.dump(plist_data, plist_path.open("wb"))
+
+              for app in tmp_path.glob("Payload/*.app"):
+                  exe = app / plistlib.load((app / "Info.plist").open("rb"))["CFBundleExecutable"]
+                  exe.chmod(0o755)
+                  print(f"exec bit restored: {exe.name}")
+              repacked = work / "NxNative_repacked.ipa"
+              with zipfile.ZipFile(repacked, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  for item in sorted(tmp_path.rglob("*")):
+                      if item.is_file():
+                          zf.write(item, item.relative_to(tmp_path).as_posix())
+              shutil.move(str(repacked), str(ipa_path))
+          EOF
+
+          python3 "$WORK/inject.py" "$WORK" "$OUTPUT" "${MOD_TITLE_ID:-0100ED400EEC2000}" "${PERF_PRESET:-}" "${GAME_NAME:-}"
+
+          CLEAN_NAME="$(printf '%s' "${GAME_NAME:-}" | sed -E 's/[\/\\:*?"<>|]+/-/g; s/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+(PORT[[:space:]]+)?BY[[:space:]]+GAMEDONG$//I')"
+          if [[ -n "$CLEAN_NAME" ]]; then
+            IPA_OUT="${CM_BUILD_DIR:-.}/${CLEAN_NAME}.ipa"
+          else
+            IPA_OUT="${CM_BUILD_DIR:-.}/NxNative.ipa"
+          fi
+          cp -f "$OUTPUT" "$IPA_OUT"
+          ls -lh "$IPA_OUT"
+          rm -rf "$WORK" "$GAME_DIR"
+
+    artifacts:
+      - "*.ipa"
+      - "/tmp/cm_runner/**/*.log"
