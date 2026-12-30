@@ -1,0 +1,189 @@
+name: Build DevilMayCry4iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Only verify the disc
+        type: boolean
+        default: false
+      xenios_ref:
+        description: XeniOS commit or tag (not verified for DMC4)
+        type: string
+        default: "0761cac"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      XENIOS_REF: ${{ inputs.xenios_ref }}
+      VERIFY_ONLY: ${{ inputs.verify_only }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard and locate project
+        run: |
+          set -euo pipefail
+          [[ '${{ github.event.repository.private }}' == true ]] || { echo 'Use a private repository'; exit 1; }
+          if [[ -f disc-manifest.json ]]; then
+            P="$PWD"
+          elif [[ -d DevilMayCry4iOS-main && -f DevilMayCry4iOS-main/disc-manifest.json ]]; then
+            P="$PWD/DevilMayCry4iOS-main"
+          else
+            echo "disc-manifest.json not found"
+            exit 1
+          fi
+          echo "P=$P" >> "$GITHUB_ENV"
+          xcodebuild -version || true
+
+      - name: Download and verify disc
+        env:
+          DMC4_ISO_URL: ${{ secrets.DMC4_ISO_URL }}
+        run: |
+          set -euo pipefail
+          : "${DMC4_ISO_URL:?Missing DMC4_ISO_URL secret}"
+
+          command -v unar || brew install unar
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/extracted"
+          curl -fL --retry 3 "$DMC4_ISO_URL" -o "$RUNNER_TEMP/dl/archive.bin"
+
+          if file "$RUNNER_TEMP/dl/archive.bin" | grep -qiE 'zip|rar|7-zip|archive|compressed'; then
+            echo "Archive detected, extracting..."
+            unar -o "$RUNNER_TEMP/extracted" "$RUNNER_TEMP/dl/archive.bin"
+            ISO_FILE=$(find "$RUNNER_TEMP/extracted" -type f -iname "*.iso" | head -n 1 || true)
+            test -n "$ISO_FILE" || { echo "No .iso found inside archive!"; exit 1; }
+            mv "$ISO_FILE" "$RUNNER_TEMP/dmc4.iso"
+            rm -rf "$RUNNER_TEMP/dl" "$RUNNER_TEMP/extracted"
+          else
+            mv "$RUNNER_TEMP/dl/archive.bin" "$RUNNER_TEMP/dmc4.iso"
+          fi
+
+          python3 "$P/tools/verify_disc.py" "$RUNNER_TEMP/dmc4.iso"
+
+      - name: Install tools and MoltenVK
+        if: ${{ !inputs.verify_only }}
+        run: |
+          set -euo pipefail
+          command -v ninja || brew install ninja
+          cmake --version
+          mkdir -p "$RUNNER_TEMP/mvk"
+          cd "$RUNNER_TEMP"
+          gh release download v1.4.2 -R KhronosGroup/MoltenVK -p 'MoltenVK-ios.tar'
+          tar -xf MoltenVK-ios.tar -C mvk
+          MVK=$(find "$PWD/mvk" -path '*/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a' -print -quit)
+          test -f "$MVK" || { echo 'MoltenVK iOS static library missing'; exit 1; }
+          echo "MVK=$MVK" >> "$GITHUB_ENV"
+
+      - name: Build patched ReXGlue runtime
+        if: ${{ !inputs.verify_only }}
+        run: |
+          set -euo pipefail
+          cd "$P"
+          RS="$P/local/rexglue-source"
+          rm -rf "$RS"
+          git clone --branch v0.13.1 --recurse-submodules https://github.com/rexglue/rexglue-sdk.git "$RS"
+          for p in "$P"/runtime-patches/*.patch; do git -C "$RS" apply "$p"; done
+          IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          cmake -S "$RS" -B "$RS/out/build/ios-arm64" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_MACOSX_BUNDLE=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF \
+            -DIconv_IS_BUILT_IN=OFF -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd" \
+            -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MVK"
+          cmake --build "$RS/out/build/ios-arm64" --parallel 3 --target \
+            rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui rexgpu-xenos-vulkan \
+            rexapu-sdl3 rexhid-sdl3 rexui-sdl3
+          for lib in rexbase rexppc rexapp rexkernel rexxam rexxbdm rexfilesystem rexhid rexapu rexui rexgpu rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3 SDL3.0; do
+            test -f "$RS/out/ios-arm64/lib${lib}.dylib" || { echo "Missing runtime library: $lib"; exit 1; }
+          done
+
+      - name: Install ReXGlue macOS SDK
+        if: ${{ !inputs.verify_only }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sdk"
+          cd "$RUNNER_TEMP"
+          gh release view v0.13.1 -R rexglue/rexglue-sdk --json assets -q '.assets[].name' > assets.txt
+          A=$(grep -iE 'mac|osx|darwin' assets.txt | grep -iE 'arm64|aarch64' | sed -n '1p' || true)
+          test -n "$A" || { cat assets.txt; echo 'ARM64 macOS SDK asset not found'; exit 1; }
+          gh release download v0.13.1 -R rexglue/rexglue-sdk -p "$A"
+          case "$A" in *.zip) unzip -q "$A" -d sdk ;; *) tar -xf "$A" -C sdk ;; esac
+          BIN=$(find "$PWD/sdk" -path '*/bin/rexglue' -type f -print -quit)
+          test -n "$BIN"
+          SDK=$(dirname "$(dirname "$BIN")")
+          test -x "$SDK/bin/rexglue"
+          test -f "$SDK/include/rex/ppc/context.h"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+
+      - name: Build XeniOS for iOS
+        if: ${{ !inputs.verify_only }}
+        run: |
+          set -euo pipefail
+          X="$RUNNER_TEMP/XeniOS"
+          rm -rf "$X"
+          git clone https://github.com/xenios-jp/XeniOS.git "$X"
+          cd "$X"
+          git checkout "$XENIOS_REF"
+          git submodule update --init --recursive --depth 1
+          test -f ./tools/build_apple_release.sh || { echo 'XeniOS build script missing at selected ref'; exit 1; }
+          ./tools/build_apple_release.sh --skip-macos-arm64 --skip-macos-x86_64
+          LIBFILE=$(find "$X" -path '*/obj/iOS/libxenia-base.a' -print -quit)
+          test -n "$LIBFILE" || { echo 'XeniOS iOS libraries not found'; exit 1; }
+          XB=${LIBFILE%%/obj/iOS/*}
+          test -f "$XB/build.ninja" -a -f "$XB/CMakeCache.txt" || { echo "Not a Ninja build tree: $XB"; exit 1; }
+          for lib in xenia-ui-metal xenia-ui xenia-base spirv2air airbc mtlb glslang-spirv fmt snappy xxhash zlib-ng; do
+            test -f "$XB/obj/iOS/lib${lib}.a" || { echo "Missing XeniOS library: $lib"; exit 1; }
+          done
+          echo "XENIOS_SOURCE=$X" >> "$GITHUB_ENV"
+          echo "XENIOS_BUILD=$XB" >> "$GITHUB_ENV"
+
+      - name: Translate game code
+        if: ${{ !inputs.verify_only }}
+        run: |
+          set -euo pipefail
+          cd "$P"
+          python3 stage.py "$RUNNER_TEMP/dmc4.iso"
+          (cd local && "$SDK/bin/rexglue" codegen dmc4_manifest.toml)
+          test -f local/generated/default/sources.cmake
+          rm -f "$RUNNER_TEMP/dmc4.iso"
+
+      - name: Build Metal driver and app
+        if: ${{ !inputs.verify_only }}
+        run: |
+          set -euo pipefail
+          cd "$P"
+          REXGLUE_SDK="$SDK" REXGLUE_SOURCE="$P/local/rexglue-source" sh metal-driver/build-ios.sh
+          DRIVER="$P/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib"
+          test -f "$DRIVER"
+          cmake -S ios-app -B local/build-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_RECOMP_OPTIMIZATION=O1 \
+            -DREXGLUE_SDK="$SDK" -DREXGLUE_IOS_SOURCE="$P/local/rexglue-source" \
+            -DDMC4_METAL_DRIVER="$DRIVER"
+          cmake --build local/build-ios --parallel 3
+          test -f local/build-ios/dmc4.app/Info.plist
+          test -f local/build-ios/dmc4.app/Frameworks/librexgpu-xenos-metal.dylib
+
+      - name: Package unsigned IPA
+        if: ${{ !inputs.verify_only }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$P/local/build-ios/dmc4.app" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/DevilMayCry4iOS-unsigned.ipa" Payload)
+          test -s "$GITHUB_WORKSPACE/DevilMayCry4iOS-unsigned.ipa"
+          ls -lh "$GITHUB_WORKSPACE/DevilMayCry4iOS-unsigned.ipa"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.verify_only }}
+        with:
+          name: dmc4-ios-ipa
+          path: DevilMayCry4iOS-unsigned.ipa
+          retention-days: 3
